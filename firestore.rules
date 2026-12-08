@@ -1,0 +1,108 @@
+rules_version = '2';
+
+// Security rules for VVU Campus Safety (non-functional requirement 4.3.1:
+// role-based access, protection of stored data).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function active() { return hasProfile() && me().active == true; }
+    function isAdmin() { return active() && me().role == 'admin'; }
+    function isSecurity() { return active() && (me().role == 'security' || me().role == 'admin'); }
+    function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // ---------------------------------------------------------------- users
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isSecurity());
+
+      // Self-registration: must claim a matching entry in the ID registry in the same batch.
+      allow create: if isAdmin() || (
+        signedIn() && request.auth.uid == uid
+        && request.resource.data.role in ['student', 'staff']
+        && request.resource.data.active == true
+        && getAfter(/databases/$(database)/documents/id_registry/$(request.resource.data.idNumber)).data.claimedBy == uid
+        && getAfter(/databases/$(database)/documents/id_registry/$(request.resource.data.idNumber)).data.role == request.resource.data.role
+      );
+
+      allow update: if isAdmin()
+        || (request.auth.uid == uid && active() && onlyChanges(['name', 'phone', 'fcmToken']));
+      allow delete: if isAdmin();
+
+      // Personal emergency contacts – only the owner.
+      match /contacts/{contactId} {
+        allow read, write: if signedIn() && request.auth.uid == uid;
+      }
+    }
+
+    // ---------------------------------------------------------------- ID registry
+    match /id_registry/{idNumber} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (
+        signedIn()
+        && (!('claimedBy' in resource.data) || resource.data.claimedBy == null)
+        && onlyChanges(['claimedBy'])
+        && request.resource.data.claimedBy == request.auth.uid
+      );
+    }
+
+    // ---------------------------------------------------------------- incidents
+    match /incidents/{incidentId} {
+      allow read: if isSecurity() || (signedIn() && resource.data.reporterId == request.auth.uid);
+
+      allow create: if active()
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.kind in ['sos', 'report'];
+
+      // Security manages everything; the reporter may only stream their
+      // live location and close their own SOS ("I'm safe").
+      allow update: if isSecurity() || (
+        signedIn() && resource.data.reporterId == request.auth.uid
+        && onlyChanges(['location', 'locationUpdatedAt', 'liveTracking', 'status', 'resolvedAt', 'updatedAt'])
+        && (request.resource.data.status == resource.data.status || request.resource.data.status == 'resolved')
+      );
+      allow delete: if isAdmin();
+
+      match /updates/{updateId} {
+        function parent() { return get(/databases/$(database)/documents/incidents/$(incidentId)).data; }
+        allow read: if isSecurity() || (signedIn() && parent().reporterId == request.auth.uid);
+        allow create: if isSecurity() || (active() && parent().reporterId == request.auth.uid);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- notifications
+    match /notifications/{id} {
+      allow read: if signedIn() && (
+        resource.data.audience == 'all'
+        || resource.data.targetUid == request.auth.uid
+        || (resource.data.audience == 'security' && isSecurity())
+      );
+      // Anyone active can alert security; only security/admin can message users or everyone.
+      allow create: if active() && (request.resource.data.audience == 'security' || isSecurity());
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------- teams, settings, audit
+    match /teams/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /settings/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /audit_logs/{id} {
+      allow create: if signedIn() && request.resource.data.actorId == request.auth.uid;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
